@@ -95,8 +95,12 @@ describe("MogickAuthPlugin end-to-end", () => {
       }
 
       if (url.endsWith("/chat/completions")) {
+        const reqHdrs = new Headers(init.headers);
+        if (reqHdrs.get("x-llm-store-resume-control") === "finish") {
+          return new Response(null, { status: 204 });
+        }
         chatAttempts++;
-        const authHdr = new Headers(init.headers).get("authorization");
+        const authHdr = reqHdrs.get("authorization");
         if (chatAttempts === 1 && authHdr === `Bearer ${jwt1}`) {
           return new Response(JSON.stringify({ error: { message: "expired" } }), { status: 401 });
         }
@@ -119,7 +123,13 @@ describe("MogickAuthPlugin end-to-end", () => {
             model: "deepseek-v4-flash-0731",
             choices: [{ index: 0, message: { role: "assistant", reasoning_content: "chain", content: "ok" } }],
           }),
-          { status: 200, headers: { "content-type": "application/json" } },
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-llm-store-request-id": "req_nonstream_1",
+            },
+          },
         );
       }
 
@@ -203,15 +213,20 @@ describe("MogickAuthPlugin end-to-end", () => {
     expect(frame0.model).toBe("deepseek-v4-flash");
     expect("reasoning_content" in frame0.choices[0].delta).toBe(false);
 
-    // Verify 11-header matrix & stripped magpie hint header
+    // Verify header matrix & stripped magpie hint header
     const chatReq = requests.find((r) => r.url.endsWith("/chat/completions"));
     expect(chatReq.headers.get("x-app-id")).toBe("mogick");
-    expect(chatReq.headers.get("user-agent")).toBe("Go-http-client/1.1");
+    expect(chatReq.headers.get("x-client-type")).toBe("mogick");
+    expect(chatReq.headers.get("x-client-version")).toBe("26.12.25.5997");
+    expect(chatReq.headers.get("user-agent")).toBe("mogick/26");
     expect(chatReq.headers.get("x-session-id")).toMatch(/^ses_/);
     expect(chatReq.headers.get("x-mogick-llm-call-id")).toMatch(/^mc_/);
+    expect(chatReq.headers.get("x-llm-store-idempotency-key")).toBe(chatReq.headers.get("x-mogick-llm-call-id"));
     expect(chatReq.headers.get("x-llm-store-resumable")).toBe("true");
     expect(chatReq.headers.get("x-magpie-session-hint")).toBeNull();
-    expect(JSON.parse(chatReq.body).reasoning_effort).toBe("high");
+    const chatBody = JSON.parse(chatReq.body);
+    expect(chatBody.reasoning_effort).toBe("high");
+    expect(chatBody.stream_options).toEqual({ include_usage: true });
 
     // 5. Toggle strip_reasoning off and verify non-stream preserves reasoning_content
     optionState.strip_reasoning = false;
@@ -225,6 +240,13 @@ describe("MogickAuthPlugin end-to-end", () => {
     });
     const nonStreamJson = await nonStreamRes.json();
     expect(nonStreamJson.choices[0].message.reasoning_content).toBe("chain");
+    await new Promise((r) => setTimeout(r, 10));
+    const nonStreamAck = requests.find(
+      (r) => r.url.endsWith("/chat/completions") && r.headers.get("x-llm-store-resume-control") === "finish",
+    );
+    expect(nonStreamAck).toBeDefined();
+    expect(nonStreamAck.headers.get("x-llm-store-request-id")).toBe("req_nonstream_1");
+    expect(nonStreamAck.headers.get("x-llm-store-idempotency-key")).toMatch(/^mc_/);
 
     // In Magpie host mode, chat should not pre-query /user/balance
     expect(requests.filter((r) => r.url.includes("/user/balance")).length).toBe(0);

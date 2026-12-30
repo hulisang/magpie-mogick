@@ -52,7 +52,7 @@ describe("models & usage", () => {
     expect(m1["deepseek-v4-flash-vision-exp"].description).toContain("默认对话模型");
     expect(m2["deepseek-v4-flash-vision-exp"].limit.output).toBe(384000);
 
-    // Also verify live flat modelinfo shape (input_modals, top-level reasoning/tool_calls/reasoning_efforts)
+    // Also verify live v3 modelinfo shape (pricing -> cost, omitted tool_calls defaults true, explicit false preserved)
     now += 700_000;
     const flatModels = await catalog.getModels({}, {
       fetchFn: async () =>
@@ -67,9 +67,26 @@ describe("models & usage", () => {
                 input_modals: ["text", "image"],
                 output_modals: ["text"],
                 reasoning: true,
-                tool_calls: true,
                 reasoning_efforts: ["low", "high", "max"],
                 credit_consumption_rate: "0.364",
+                pricing: {
+                  currency: "USD",
+                  unpriced: false,
+                  input_per_1m: "0.5",
+                  output_per_1m: "1.5",
+                  cache_read_per_1m: "0.1",
+                },
+              },
+              {
+                id: "unpriced-no-tools",
+                name: "Unpriced Model",
+                context_length: 65536,
+                tool_calls: false,
+                pricing: {
+                  currency: "USD",
+                  unpriced: true,
+                  input_per_1m: "1.0",
+                },
               },
             ],
             scenes: { default_image_understanding_model: "deepseek-v4.1-flash" },
@@ -82,7 +99,14 @@ describe("models & usage", () => {
     expect(flatModels["deepseek-v4.1-flash"].capabilities.input.image).toBe(true);
     expect(flatModels["deepseek-v4.1-flash"].variants).toEqual({ low: {}, high: {}, max: {} });
     expect(flatModels["deepseek-v4.1-flash"].rate).toBe(0.364);
+    expect(flatModels["deepseek-v4.1-flash"].cost).toEqual({
+      input: 0.5,
+      output: 1.5,
+      cache: { read: 0.1, write: 0 },
+    });
     expect(flatModels["deepseek-v4.1-flash"].description).toContain("默认识图模型");
+    expect(flatModels["unpriced-no-tools"].capabilities.toolcall).toBe(false);
+    expect("cost" in flatModels["unpriced-no-tools"]).toBe(false);
 
     // Advance past TTL and simulate upstream failure -> fallback with fellBack symbol
     now += 700_000;

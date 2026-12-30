@@ -3,6 +3,8 @@ import {
   BALANCE_URL,
   BASE_URL,
   CHAT_USER_AGENT,
+  CLIENT_TYPE,
+  CLIENT_VERSION,
   DEFAULT_MODELS,
   DEFAULT_OPTIONS,
   OAUTH_BASE_URL,
@@ -25,7 +27,16 @@ import {
   requestDeviceCode,
 } from "./lib/oauth.mjs";
 import {
+  acknowledgeKeyedFinish,
+  createResumableSseStream,
+  extractStoreRequestId,
+  isResumableAccepted,
+} from "./lib/stream.mjs";
+import {
+  compatChatSystemMessages,
   createSseTransformStream,
+  eventIDAtOrBefore,
+  parseLlmStoreStreamError,
   rewriteCompletionResponse,
   rewriteRequestBody,
   rewriteSseFrame,
@@ -363,6 +374,8 @@ export const MogickAuthPlugin = async (input = {}, pluginOptions = {}) => {
             const traceIds = sessionTracker.acquire(key, clientModel, magpieSessionHint);
             headers.set("content-type", "application/json");
             headers.set("x-app-id", APP_ID);
+            headers.set("x-client-type", CLIENT_TYPE);
+            headers.set("x-client-version", CLIENT_VERSION);
             headers.set("user-agent", CHAT_USER_AGENT);
             headers.set("x-session-id", traceIds.sessionId);
             headers.set("x-mogick-session-id", traceIds.sessionId);
@@ -370,6 +383,7 @@ export const MogickAuthPlugin = async (input = {}, pluginOptions = {}) => {
             headers.set("x-mogick-turn-id", traceIds.turnId);
             headers.set("x-mogick-step-id", traceIds.stepId);
             headers.set("x-mogick-llm-call-id", traceIds.callId);
+            headers.set("x-llm-store-idempotency-key", traceIds.callId);
             headers.set("x-chat-id", traceIds.chatId);
             headers.set("traceparent", traceIds.traceparent);
             headers.set("authorization", `Bearer ${auth.access}`);
@@ -428,17 +442,34 @@ export const MogickAuthPlugin = async (input = {}, pluginOptions = {}) => {
             }
 
             const contentType = (res.headers.get("content-type") || "").toLowerCase();
+            const reqSignal = reqInit?.signal ?? (reqInput instanceof Request ? reqInput.signal : undefined);
             if (isStream && res.body && (!contentType.includes("application/json") || contentType.includes("text/event-stream"))) {
               outHeaders.delete("content-length");
               outHeaders.delete("content-encoding");
-              const transformed = res.body.pipeThrough(
-                createSseTransformStream({
+              const stream = createResumableSseStream({
+                initialResponse: res,
+                targetUrl,
+                method,
+                headers,
+                body: rewrittenBody,
+                fetchFn,
+                signal: reqSignal,
+                sleepFn,
+                refreshAuthFn: auth.refresh
+                  ? async () => {
+                      const renewed = await refreshSingleFlight(key, auth.refresh);
+                      auth = await persistRefreshedAuth(auth, renewed);
+                      return auth.access;
+                    }
+                  : undefined,
+                logFn: emitLog,
+                frameOptions: {
                   clientModel,
                   stripMogickArgs: stripArgs,
                   stripReasoning: stripReason,
-                }),
-              );
-              return new Response(transformed, {
+                },
+              });
+              return new Response(stream, {
                 status: res.status,
                 statusText: res.statusText,
                 headers: outHeaders,
@@ -446,6 +477,17 @@ export const MogickAuthPlugin = async (input = {}, pluginOptions = {}) => {
             }
 
             const respText = await res.text();
+            const storeRequestId = extractStoreRequestId(res.headers);
+            if (storeRequestId && !reqSignal?.aborted && headers.get("x-llm-store-idempotency-key")) {
+              void acknowledgeKeyedFinish({
+                targetUrl,
+                method,
+                headers,
+                body: rewrittenBody,
+                requestId: storeRequestId,
+                fetchFn,
+              });
+            }
             const transformedText = rewriteCompletionResponse(respText, {
               clientModel,
               stripMogickArgs: stripArgs,
@@ -484,4 +526,11 @@ export const _internal = {
   rewriteCompletionResponse,
   rewriteSseFrame,
   createSseTransformStream,
+  compatChatSystemMessages,
+  eventIDAtOrBefore,
+  parseLlmStoreStreamError,
+  createResumableSseStream,
+  acknowledgeKeyedFinish,
+  extractStoreRequestId,
+  isResumableAccepted,
 };
